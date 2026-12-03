@@ -3,35 +3,36 @@ name = "dnsrecon"
 description = "DNS Enumeration Script"
 readme = "README.md"
 authors = [{ name = "Carlos Perez", email = "carlos_perez@darkoperator.com" }]
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 urls.Homepage = "https://github.com/darkoperator/dnsrecon"
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "License :: OSI Approved :: GNU General Public License v2 (GPLv2)",
     "Operating System :: OS Independent",
 ]
 dynamic = ["version"]
 dependencies = [
-    "dnspython>=2.9.2",
+    "dnspython==2.9.2",
     "netaddr",
     "httpx==0.28.1",
-    "loguru",
+    "loguru==0.8.0",
     "fastapi==0.139.0",
-    "uvicorn[standard]==0.49.0",
+    "uvicorn[standard]==0.54.0",
     "slowapi==0.1.10",
     "stamina==26.1.0",
     "ujson==5.13.0",
 ]
 
 [project.optional-dependencies]
+# DNS over HTTPS (-n https://...) and DNS over QUIC (-n quic://...) name servers
+doh = ["dnspython[doh]"]
+doq = ["dnspython[doq]"]
 dev = [
-    "pytest==9.1.1",
-    "pytest-asyncio==1.4.0",
-    "ruff==0.15.20",
-    "pyupgrade==3.21.2",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "ruff==0.17.6",
+    "pyupgrade==3.22.0",
     "types-ujson==5.10.0.20250822"
 ]
 
@@ -69,7 +70,7 @@ testpaths = [
 python-preference = "managed"
 
 [tool.uv.pip]
-python-version = "3.12"
+python-version = "3.14"
 
 [tool.ruff]
 # Exclude a variety of commonly ignored directories.
@@ -95,7 +96,7 @@ exclude = [
 ]
 
 line-length = 130
-target-version = "py312"
+target-version = "py314"
 show-fixes = true
 
 [tool.ruff.lint]
@@ -118,10 +119,6 @@ unfixable = []
 
 # Allow unused variables when underscore-prefixed.
 dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
-
-[tool.pyrefly]
-python-version = "3.12.0"
-ignore-missing-imports = ["*"]
 
 [tool.ruff.format]
 # Like Black, use double quotes for strings.

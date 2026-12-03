@@ -82,7 +82,7 @@ def test_general_enum_bing_addresses_feed_whois(monkeypatch):
     ]
     seen_ips = []
 
-    def fake_whois_ips(res_arg, ip_list, whois_ranges=None):
+    def fake_whois_ips(res_arg, ip_list, whois_ranges=None, **kwargs):
         seen_ips.extend(ip_list)
         return None
 
@@ -303,7 +303,9 @@ def test_brute_domain_uses_provided_dictionary_path(tmp_path):
         result = cli.brute_domain(mock_resolver, str(dict_file), "example.com", thread_num=1)
 
     assert result == []
-    mock_resolver.get_ip.assert_called_once_with("www.example.com")
+    mock_resolver.bulk_lookup.assert_called_once()
+    kind, targets = mock_resolver.bulk_lookup.call_args.args[:2]
+    assert (kind, list(targets)) == ('ip', ["www.example.com"])
 
 
 def test_brute_domain_logs_missing_dictionary_file(tmp_path):

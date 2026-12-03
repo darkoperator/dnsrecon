@@ -18,8 +18,6 @@ only the date would change, the existing file is left untouched so regenerating
 never produces date-only churn.
 """
 
-from __future__ import annotations
-
 import argparse
 import os
 import re

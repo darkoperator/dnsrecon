@@ -15,6 +15,8 @@
 #    You should have received a copy of the GNU General Public License
 #    along with this program; if not, write to the Free Software
 #    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+import base64
+import bisect
 import datetime
 import ipaddress
 import json
@@ -34,9 +36,12 @@ from xml.dom import minidom
 from xml.etree import ElementTree
 from xml.etree.ElementTree import Element
 
+import dns.dnssec
+import dns.edns
 import dns.exception
 import dns.flags
 import dns.message
+import dns.name
 import dns.query
 import dns.rdata
 import dns.rdataclass
@@ -51,7 +56,13 @@ from loguru import logger
 
 from dnsrecon.lib.bingenum import *
 from dnsrecon.lib.crtenum import scrape_crtsh
-from dnsrecon.lib.dnshelper import DnsHelper
+from dnsrecon.lib.dnshelper import (
+    DnsHelper,
+    NameserverSpecError,
+    extended_errors_from_exception,
+    format_extended_errors,
+    parse_nameserver,
+)
 from dnsrecon.lib.shodan import ShodanClientError, make_shodan_client
 from dnsrecon.lib.whois import *
 from dnsrecon.lib.yandexenum import *
@@ -89,7 +100,7 @@ def parse_scan_types(type_arg, valid_types):
         return []
 
     scan_types = type_arg.lower().strip().split(',')
-    if any(not scan_type or not scan_type.isalpha() for scan_type in scan_types):
+    if any(not scan_type or not (scan_type.isascii() and scan_type.isalnum()) for scan_type in scan_types):
         raise ScanTypeSyntaxError
 
     incorrect_types = [scan_type for scan_type in scan_types if scan_type not in valid_types]
@@ -435,16 +446,22 @@ def check_nxdomain_hijack(nameserver):
     res = dns.resolver.Resolver(configure=False)
     res.nameservers = [nameserver]
     res.timeout = 5.0
+    res.use_edns(0, 0, 1232)
 
     address = []
 
     for record_type in ('A', 'AAAA'):
         try:
             answers = res.resolve(testname, record_type, tcp=True)
+        except (dns.resolver.NXDOMAIN, dns.resolver.NoNameservers) as e:
+            # Filtering resolvers mark rewritten answers with EDE 15-17 (Blocked,
+            # Censored, Filtered) even when they return a plain NXDOMAIN.
+            ede = extended_errors_from_exception(e)
+            if ede:
+                logger.warning(f'Nameserver {nameserver} reported {ede} for {testname}')
+            continue
         except (
             OSError,
-            dns.resolver.NoNameservers,
-            dns.resolver.NXDOMAIN,
             dns.exception.Timeout,
             dns.resolver.NoAnswer,
             dns.query.BadResponse,
@@ -468,6 +485,9 @@ def check_nxdomain_hijack(nameserver):
     addresses = ', '.join(address)
     logger.error(f'Nameserver {nameserver} performs NXDOMAIN hijacking')
     logger.error(f'It resolves nonexistent domains to {addresses}')
+    ede = format_extended_errors(answers.response)
+    if ede:
+        logger.error(f'The answer carried {ede}')
     logger.error('This server has been removed from the name server list!')
     return True
 
@@ -498,30 +518,20 @@ def brute_tlds(res, domain, verbose=False, thread_num=None):
 
     found_tlds = []
 
+    targets = [f'{domain}.{tld}' for tld in total_tlds]
+    if verbose:
+        for full_domain in targets:
+            logger.info(f'Queuing: {full_domain}')
+
+    def on_result(full_domain, rows):
+        # Display results as soon as each lookup completes
+        for type_, name_, addr_ in rows:
+            if type_ in ['A', 'AAAA']:
+                logger.info(f'\t {type_} {name_} {addr_}')
+                found_tlds.append({'type': type_, 'name': name_, 'address': addr_})
+
     try:
-        with futures.ThreadPoolExecutor(max_workers=thread_num) as executor:
-            future_results = {}
-
-            for tld in total_tlds:
-                full_domain = f'{domain}.{tld}'
-                future_results[executor.submit(res.get_ip, full_domain)] = full_domain
-
-                if verbose:
-                    logger.info(f'Queuing: {full_domain}')
-
-            # Display results as soon as threads are completed
-            for future in futures.as_completed(future_results):
-                full_domain = future_results[future]
-                try:
-                    res_ = future.result()
-                    if res_:
-                        for type_, name_, addr_ in res_:
-                            if type_ in ['A', 'AAAA']:
-                                logger.info(f'\t {type_} {name_} {addr_}')
-                                found_tlds.append({'type': type_, 'name': name_, 'address': addr_})
-                except Exception as e:
-                    logger.error(f'Error resolving domain {full_domain}: {e}')
-
+        res.bulk_lookup('ip', targets, thread_num, on_result)
     except Exception as e:
         logger.error(f'Error during brute force: {e}')
 
@@ -666,31 +676,20 @@ def brute_reverse(res, ip_list, verbose=False, thread_num=None):
     end_ip = expanded_ips[-1]
     logger.info(f'Performing Reverse Lookup from {start_ip} to {end_ip}')
 
-    ip_group_size = 255
-    for ip_group in [expanded_ips[j : j + ip_group_size] for j in range(0, len(expanded_ips), ip_group_size)]:
-        try:
-            if verbose:
-                for ip in ip_group:
-                    logger.info(f'Trying {ip}')
+    if verbose:
+        for ip in expanded_ips:
+            logger.info(f'Trying {ip}')
 
-            with futures.ThreadPoolExecutor(max_workers=thread_num) as executor:
-                # Submit each IP for reverse lookup, converting to string as necessary
-                future_results = {executor.submit(res.get_ptr, str(ip)): ip for ip in ip_group}
+    def on_result(ip_address, rows):
+        # Display logs as soon as each lookup completes
+        for type_, name_, addr_ in rows:
+            returned_records.append({'type': type_, 'name': name_, 'address': addr_})
+            logger.info(f'\t {type_} {name_} {addr_}')
 
-                # Display logs as soon as a thread is finished
-                for future in futures.as_completed(future_results):
-                    ip_address = future_results[future]
-                    try:
-                        res_ = future.result()
-                        if res_:
-                            for type_, name_, addr_ in res_:
-                                returned_records.append({'type': type_, 'name': name_, 'address': addr_})
-                                logger.info(f'\t {type_} {name_} {addr_}')
-                    except Exception as e:
-                        logger.error(f'Error resolving IP {ip_address}: {e}')
-
-        except Exception as e:
-            logger.error(f'Error with thread executor: {e}')
+    try:
+        res.bulk_lookup('ptr', (str(ip) for ip in expanded_ips), thread_num, on_result)
+    except Exception as e:
+        logger.error(f'Error during reverse lookup: {e}')
 
     logger.info(f'{len(returned_records)} Records Found')
     return returned_records
@@ -739,32 +738,31 @@ def brute_domain(
         logger.error(f'Failed to read dictionary file {dictfile}: {e}')
         return []
 
-    with futures.ThreadPoolExecutor(max_workers=thread_num) as executor:
-        future_results = {executor.submit(res.get_ip, target): target for target in targets}
-        # Display logs as soon as a thread is finished
-        for future in futures.as_completed(future_results):
-            result = future.result()
-            for type_, name_, address_or_target_ in result:
-                print_and_append = False
-                found_dict = {'type': type_, 'name': name_}
-                if type_ in ['A', 'AAAA']:
-                    # Filter Records if filtering was enabled
-                    if filter_:
-                        if not wildcard_set or address_or_target_ not in wildcard_set:
-                            print_and_append = True
-                            found_dict['address'] = address_or_target_
-                    else:
+    def on_result(target, result):
+        # Display logs as soon as each lookup completes
+        for type_, name_, address_or_target_ in result:
+            print_and_append = False
+            found_dict = {'type': type_, 'name': name_}
+            if type_ in ['A', 'AAAA']:
+                # Filter Records if filtering was enabled
+                if filter_:
+                    if not wildcard_set or address_or_target_ not in wildcard_set:
                         print_and_append = True
                         found_dict['address'] = address_or_target_
-                elif type_ == 'CNAME':
+                else:
                     print_and_append = True
-                    found_dict['target'] = address_or_target_
+                    found_dict['address'] = address_or_target_
+            elif type_ == 'CNAME':
+                print_and_append = True
+                found_dict['target'] = address_or_target_
 
-                if print_and_append:
-                    logger.info(f'\t {type_} {name_} {address_or_target_}')
-                    found_hosts.append(found_dict)
+            if print_and_append:
+                logger.info(f'\t {type_} {name_} {address_or_target_}')
+                found_hosts.append(found_dict)
 
-            brtdata.append(res)
+        brtdata.append(res)
+
+    res.bulk_lookup('ip', targets, thread_num, on_result)
 
     logger.info(f'{len(found_hosts)} Records Found')
     return found_hosts
@@ -788,8 +786,9 @@ def in_cache(res, dict_file, ns):
                     if rcd.rdtype not in [1, 5]:
                         continue
 
-                    found_record = {'name': an.name, 'ttl': an.ttl}
-                    status = f'\tName: {an.name} TTL: {an.ttl} '
+                    name_ = an.name.to_text().rstrip('.')
+                    found_record = {'name': name_, 'ttl': an.ttl}
+                    status = f'\tName: {name_} TTL: {an.ttl} '
 
                     if rcd.rdtype == 1:
                         found_record['type'] = 'A'
@@ -797,8 +796,8 @@ def in_cache(res, dict_file, ns):
                         status += f'Address: {rcd.address} Type: A'
                     elif rcd.rdtype == 5:
                         found_record['type'] = 'CNAME'
-                        found_record['target'] = rcd.target
-                        status += f'Target: {rcd.target} Type: CNAME'
+                        found_record['target'] = rcd.target.to_text().rstrip('.')
+                        status += f'Target: {found_record["target"]} Type: CNAME'
 
                     logger.info(status)
                     found_records.append(found_record)
@@ -883,13 +882,14 @@ def get_whois_nets_iplist(ip_list):
     return [seen.setdefault(idfun(e), e) for e in found_nets if idfun(e) not in seen]
 
 
-def whois_ips(res, ip_list, whois_ranges=None):
+def whois_ips(res, ip_list, whois_ranges=None, interactive=None):
     """
     This function will process the results of the whois lookups and present the
     user with the list of net ranges found and ask the user if he wishes to perform
     a reverse lookup on any of the ranges or all the ranges. When stdin is not
     attached to a TTY (pipelines, CI, REST API, containers without -it), the
     prompt is skipped and all discovered ranges are reverse-looked-up by default.
+    Pass interactive=False to skip the prompt regardless of stdin (e.g. from the API).
     """
     found_records = []
     logger.info('Performing Whois lookup against records found.')
@@ -905,7 +905,9 @@ def whois_ips(res, ip_list, whois_ranges=None):
                     list_whois[i]['orgname'],
                 )
             )
-        if sys.stdin.isatty():
+        if interactive is None:
+            interactive = sys.stdin.isatty()
+        if interactive:
             logger.info('What Range do you wish to do a Reverse Lookup for?')
             logger.info('number, comma separated list, a for all or n for none')
             val = sys.stdin.readline()[:-1]
@@ -1144,7 +1146,7 @@ def write_db(db, data):
 def get_nsec_type(domain, res):
     target = '0.' + domain
 
-    answer = get_a_answer(res, target, res._res.nameservers[0], res._res.timeout)
+    answer = get_a_answer(res, target, res.primary_nameserver, res._res.timeout)
     for a in answer.authority:
         if a.rdtype == 50:
             return 'NSEC3'
@@ -1157,26 +1159,19 @@ def dns_sec_check(domain, res):
     Check if a zone is configured for DNSSEC and if so is NSEC or NSEC3 is used.
     """
     try:
-        answer = res.resolve(domain, 'DNSKEY', res._res.nameservers[0])
+        answer = res.resolve(domain, 'DNSKEY', res.primary_nameserver)
         logger.info(f'DNSSEC is configured for {domain}')
         nsectype = get_nsec_type(domain, res)
         logger.info('DNSKEYs:')
         for rdata in answer:
-            if rdata.flags == 256:
-                key_type = 'ZSK'
-            if rdata.flags == 257:
-                key_type = 'KSk'
+            # The SEP bit (flags & 1) marks key-signing keys, e.g. 257 or revoked 385
+            key_type = 'KSK' if rdata.flags & 1 else 'ZSK'
             logger.info(f'\t{nsectype} {key_type} {algorithm_to_text(rdata.algorithm)} {dns.rdata._hexify(rdata.key)}')
-    except dns.resolver.NXDOMAIN:
-        logger.error(f'Could not resolve domain: {domain}')
-        sys.exit(1)
-    except dns.resolver.NoNameservers:
-        logger.error(f'All nameservers failed to answer the DNSSEC query for {domain}')
-    except dns.exception.Timeout:
-        logger.error('A timeout error occurred please make sure you can reach the target DNS Servers')
-        logger.error(f'directly and requests are not being filtered. Increase the timeout from {res._res.timeout} second')
-        logger.error('to a higher number with --lifetime <time> option.')
-        sys.exit(1)
+    # NXDOMAIN and Timeout propagate so callers decide (main() logs and moves on)
+    except dns.resolver.NoNameservers as e:
+        # e.g. 'EDE 6 (DNSSEC Bogus)' when the zone's signatures do not validate
+        ede = extended_errors_from_exception(e)
+        logger.error(f'All nameservers failed to answer the DNSSEC query for {domain}' + (f' ({ede})' if ede else ''))
     except dns.resolver.NoAnswer:
         logger.error(f'No answer for DNSSEC query for {domain}')
 
@@ -1196,10 +1191,47 @@ def check_bindversion(res, ns_server, timeout):
                 version = response.answer[0].to_text().split(' ')[-1]
                 logger.info(f'\t Bind Version for {ns_server} {version}')
 
-        except (OSError, dns.resolver.NXDOMAIN, dns.exception.Timeout, dns.resolver.NoAnswer, dns.query.BadResponse):
+        except OSError, dns.resolver.NXDOMAIN, dns.exception.Timeout, dns.resolver.NoAnswer, dns.query.BadResponse:
             pass
 
     return version
+
+
+def nsid_to_text(nsid: bytes) -> str:
+    """Show an NSID as text when it is printable ASCII, otherwise as hex."""
+    try:
+        text = nsid.decode('ascii')
+        if text.isprintable():
+            return text
+    except UnicodeDecodeError:
+        pass
+    return nsid.hex()
+
+
+def check_nsid(res, ns_server, timeout):
+    """
+    Ask a name server for its Name Server Identifier (RFC 5001). Anycast operators
+    use it to say which instance answered, e.g. 'fra1.ns.example'. Returns '' if
+    the server does not supply one.
+    """
+    if CONFIG and CONFIG.get('disable_check_bindversion', False):
+        return ''
+
+    flags = dns.flags.RD if res._recursion_desired else 0
+    request = dns.message.make_query(
+        res._domain or '.', dns.rdatatype.SOA, flags=flags, use_edns=0, options=[dns.edns.NSIDOption(b'')]
+    )
+    try:
+        response = res.query(request, ns_server, timeout=timeout)
+    except OSError, EOFError, dns.exception.DNSException:
+        return ''
+
+    for option in response.options:
+        if option.otype == dns.edns.OptionType.NSID and option.nsid:
+            nsid = nsid_to_text(option.nsid)
+            logger.info(f'\t NSID for {ns_server} {nsid}')
+            return nsid
+    return ''
 
 
 def check_recursive(res, ns_server, timeout):
@@ -1218,7 +1250,7 @@ def check_recursive(res, ns_server, timeout):
             if result:
                 logger.error(f'\t Recursion enabled on NS Server {ns_server}')
                 is_recursive = True
-        except (OSError, dns.exception.Timeout):
+        except OSError, dns.exception.Timeout:
             pass
 
     return is_recursive
@@ -1239,6 +1271,7 @@ def general_enum(
     do_shodan=False,
     shodan_api_key=None,
     shodan_active=False,
+    interactive=None,
 ):
     """
     Function for performing general enumeration of a domain. It gets SOA, NS, MX
@@ -1311,25 +1344,26 @@ def general_enum(
                 # Save dictionary of returned record
                 recursive = check_recursive(res, ns_rcrd[2], res._res.timeout)
                 bind_ver = check_bindversion(res, ns_rcrd[2], res._res.timeout)
-                returned_records.extend(
-                    [
-                        {
-                            'domain': domain,
-                            'type': ns_rcrd[0],
-                            'target': ns_rcrd[1],
-                            'address': ns_rcrd[2],
-                            'recursive': str(recursive),
-                            'Version': bind_ver,
-                        }
-                    ]
-                )
+                ns_record = {
+                    'domain': domain,
+                    'type': ns_rcrd[0],
+                    'target': ns_rcrd[1],
+                    'address': ns_rcrd[2],
+                    'recursive': str(recursive),
+                    'Version': bind_ver,
+                }
+                nsid = check_nsid(res, ns_rcrd[2], res._res.timeout)
+                if nsid:
+                    ns_record['nsid'] = nsid
+                returned_records.append(ns_record)
                 ip_for_whois.append(ns_rcrd[2])
 
         except dns.resolver.NoAnswer:
             logger.error(f'Could not Resolve NS Records for {domain}')
-        except dns.resolver.NoNameservers:
-            logger.error(f'All nameservers failed to answer the NS query for {domain}')
-            sys.exit(1)
+        except dns.resolver.NoNameservers as e:
+            ede = extended_errors_from_exception(e)
+            logger.error(f'All nameservers failed to answer the NS query for {domain}' + (f' ({ede})' if ede else ''))
+            return returned_records
 
         # Enumerate MX Records
         try:
@@ -1506,7 +1540,7 @@ def general_enum(
 
         if do_whois:
             try:
-                whois_rcd = whois_ips(res, ip_for_whois, whois_ranges=whois_ranges)
+                whois_rcd = whois_ips(res, ip_for_whois, whois_ranges=whois_ranges, interactive=interactive)
             except Exception as e:
                 logger.error(f'WHOIS enumeration failed: {e!s} — skipping')
                 whois_rcd = None
@@ -1577,10 +1611,9 @@ def lookup_next(target, res):
     """
     Try to get the most accurate information for the record found.
     """
-    DnsHelper(target, recursion_desired=res._recursion_desired)
     returned_records = []
 
-    if re.search(r'^_[A-Za-z0-9_-]*._[A-Za-z0-9_-]*.', target, re.I):
+    if re.search(r'^_[A-Za-z0-9_-]*\._[A-Za-z0-9_-]*\.', target, re.I):
         srv_answer = res.get_srv(target)
         if len(srv_answer) > 0:
             for r in srv_answer:
@@ -1595,7 +1628,7 @@ def lookup_next(target, res):
                     }
                 )
 
-    elif re.search(r'(_autodiscover\\.|_spf\\.|_domainkey\\.)', target, re.I):
+    elif re.search(r'(_autodiscover\.|_spf\.|_domainkey\.)', target, re.I):
         txt_answer = res.get_txt(target)
         if len(txt_answer) > 0:
             for r in txt_answer:
@@ -1659,43 +1692,34 @@ def ds_zone_walk(res, domain, request_timeout):
     records section of the message to find the next host to query in the zone.
     """
     logger.info(f'Performing NSEC Zone Walk for {domain}')
-    logger.info(f'Getting SOA record for {domain}')
-
-    nameserver = ''
-
-    try:
-        target_soas = res.get_soa()
-        if target_soas:
-            first_ns = target_soas[0]
-            if first_ns:
-                nameserver = first_ns[2]
-                if nameserver:
-                    logger.info(f'Name Server {nameserver} will be used')
-                    res = DnsHelper(domain, nameserver, request_timeout, recursion_desired=res._recursion_desired)
-
-        if not nameserver:
-            logger.error('This zone appears to be misconfigured, no SOA record found.')
-
-    except Exception as err:
-        logger.error(f'Exception while trying to determine the SOA records for domain {domain}: {err}')
-
+    res, nameserver = authoritative_helper(res, domain, request_timeout)
     timeout = res._res.timeout
+    origin = dns.name.from_text(domain)
 
     records = []
 
-    transformations = [
-        # Send the hostname as-is
-        lambda h, hc, dc: h,
-        # Prepend a zero as a subdomain
-        lambda h, hc, dc: f'0.{h}',
-        # Append a hyphen to the host portion
-        lambda h, hc, dc: f'{hc}-.{dc}' if hc else None,
-        # Double the last character of the host portion
-        lambda h, hc, dc: f'{hc}{hc[-1]}.{dc}' if hc else None,
-    ]
+    def walk_targets(hostname):
+        """
+        Names whose NSEC answers reveal what follows hostname: the name itself, its
+        immediate successor including children ('\\000.www') and, below the apex, its
+        next sibling skipping children ('www\\000'), per RFC 4471.
+        """
+        name = dns.name.from_text(hostname)
+        targets = [name]
+        for prefix_ok in (True, False):
+            if not prefix_ok and name == origin:
+                continue
+            try:
+                targets.append(name.successor(origin, prefix_ok=prefix_ok))
+            except ValueError, dns.name.NameTooLong:
+                continue
+        return targets
 
     pending = {domain}
     finished = set()
+
+    # Only follow NSEC names inside the zone being walked
+    walk_filter = '.' + domain.rstrip('.').lower()
 
     try:
         while pending:
@@ -1706,31 +1730,10 @@ def ds_zone_walk(res, domain, request_timeout):
             # Get all the records we can for the hostname
             records.extend(lookup_next(hostname, res))
 
-            # Arrange the arguments for the transformations
-            fields = re.search(r'^(^[^.]*)\.(\S+\.\S*)$', hostname)
-
-            domain_portion = hostname
-            if fields and fields.group(2):
-                domain_portion = fields.group(2)
-
-            host_portion = ''
-            if fields and fields.group(1):
-                host_portion = fields.group(1)
-
-            params = [hostname, host_portion, domain_portion]
-
-            walk_filter = '.' + domain_portion
-            walk_filter_offset = len(walk_filter) + 1
-
-            for transformation in transformations:
-                # Apply the transformation
-                target = transformation(*params)
-                if not target:
-                    continue
-
+            for target in walk_targets(hostname):
                 # Perform a DNS query for the target and process the response
                 if not nameserver:
-                    response = get_a_answer(res, target, res._res.nameservers[0], timeout)
+                    response = get_a_answer(res, target, res.primary_nameserver, timeout)
                 else:
                     response = get_a_answer(res, target, nameserver, timeout)
                 for a in response.authority:
@@ -1751,8 +1754,9 @@ def ds_zone_walk(res, domain, request_timeout):
 
                         # Avoid walking outside of the target domain. This
                         # happens with certain misconfigured domains.
-                        if r.next.to_text()[-walk_filter_offset:-1] == walk_filter:
-                            pending.add(r.next.to_text()[:-1])
+                        next_name = r.next.to_text()[:-1]
+                        if next_name.lower().endswith(walk_filter):
+                            pending.add(next_name)
 
             # Ensure nothing pending has already been queried
             pending -= finished
@@ -1777,7 +1781,190 @@ def ds_zone_walk(res, domain, request_timeout):
         logger.info(f'{len(records)} records found')
     else:
         logger.error('Zone could not be walked')
+        try:
+            if get_nsec_type(domain, res) == 'NSEC3':
+                logger.info('The zone uses NSEC3; use -t nsec3 to collect and crack its hashed names.')
+        except Exception:
+            pass
 
+    return records
+
+
+def authoritative_helper(res, domain, request_timeout):
+    """
+    Return (helper, nameserver) for querying the zone's primary name server from
+    its SOA, falling back to res when the SOA cannot be resolved.
+    """
+    logger.info(f'Getting SOA record for {domain}')
+    nameserver = ''
+    try:
+        target_soas = res.get_soa()
+        if target_soas and target_soas[0]:
+            nameserver = target_soas[0][2]
+            if nameserver:
+                logger.info(f'Name Server {nameserver} will be used')
+                res = DnsHelper(domain, nameserver, request_timeout, res._proto, recursion_desired=res._recursion_desired)
+        if not nameserver:
+            logger.error('This zone appears to be misconfigured, no SOA record found.')
+    except Exception as err:
+        logger.error(f'Exception while trying to determine the SOA records for domain {domain}: {err}')
+    return res, nameserver
+
+
+NSEC3_MAX_QUERIES = 5000
+NSEC3_MAX_CANDIDATES_PER_QUERY = 100_000
+
+
+class Nsec3Chain:
+    """
+    The NSEC3 hashed-owner chain of a zone as it is discovered: owner hash -> next
+    hash, in base32hex upper case (whose sort order matches the hash order).
+    """
+
+    def __init__(self):
+        self.next_of: dict[str, str] = {}
+        self.params: tuple[bytes, int, int] | None = None  # (salt, iterations, algorithm)
+        self._owners = []
+        self._dirty = False
+
+    def add(self, owner_hash, next_hash, salt, iterations, algorithm):
+        owner_hash, next_hash = owner_hash.upper(), next_hash.upper()
+        if self.params is None:
+            self.params = (salt, iterations, algorithm)
+        if self.next_of.get(owner_hash) != next_hash:
+            self.next_of[owner_hash] = next_hash
+            self._dirty = True
+
+    def hash(self, name):
+        if self.params is None:
+            raise ValueError('NSEC3 parameters are not known until a first NSEC3 record is seen')
+        salt, iterations, algorithm = self.params
+        return dns.dnssec.nsec3_hash(name, salt, iterations, algorithm)
+
+    def covers(self, hashed):
+        """True if hashed falls in (or on the owner of) an interval already known."""
+        if not self.next_of:
+            return False
+        if self._dirty:
+            self._owners = sorted(self.next_of)
+            self._dirty = False
+        index = bisect.bisect_right(self._owners, hashed) - 1
+        owner = self._owners[index]  # index -1 is the last owner: the wrap-around interval
+        nxt = self.next_of[owner]
+        if owner < nxt:
+            return owner <= hashed < nxt
+        return hashed >= owner or hashed < nxt
+
+    def complete(self):
+        """True once following next pointers walks a single loop through every owner."""
+        if not self.next_of or any(nxt not in self.next_of for nxt in self.next_of.values()):
+            return False
+        start = next(iter(self.next_of))
+        current, steps = start, 0
+        while True:
+            current = self.next_of[current]
+            steps += 1
+            if current == start:
+                return steps == len(self.next_of)
+            if steps > len(self.next_of):
+                return False
+
+
+def nsec3_enum(res, domain, dictfile, request_timeout, max_queries=NSEC3_MAX_QUERIES):
+    """
+    Enumerate an NSEC3-signed zone: query random names that hash into gaps of the
+    chain known so far (hashing locally with dnspython's nsec3_hash, so already covered
+    names are never sent) until the chain closes or max_queries is reached, then hash
+    every word of dictfile under the zone and report the names whose hashes exist.
+    Hashes left uncracked are returned as NSEC3 records for offline cracking.
+    """
+    logger.info(f'Performing NSEC3 enumeration for {domain}')
+    res, nameserver = authoritative_helper(res, domain, request_timeout)
+    ns = nameserver or res.primary_nameserver
+    timeout = res._res.timeout
+    domain = domain.rstrip('.')
+    chain = Nsec3Chain()
+    queries = 0
+
+    try:
+        while queries < max_queries and not chain.complete():
+            candidate = None
+            for _ in range(NSEC3_MAX_CANDIDATES_PER_QUERY):
+                name = generate_testname(12, domain).lower()
+                if chain.params is None or not chain.covers(chain.hash(name)):
+                    candidate = name
+                    break
+            if candidate is None:
+                logger.info('Could not find an uncovered hash range; stopping collection')
+                break
+
+            response = get_a_answer(res, candidate, ns, timeout)
+            queries += 1
+            found_nsec3 = False
+            for rrset in response.authority:
+                if rrset.rdtype != dns.rdatatype.NSEC3:
+                    continue
+                found_nsec3 = True
+                owner_hash = rrset.name.labels[0].decode()
+                for rdata in rrset:
+                    next_hash = base64.b32hexencode(rdata.next).decode()
+                    chain.add(owner_hash, next_hash, rdata.salt, rdata.iterations, rdata.algorithm)
+            if queries == 1 and not found_nsec3:
+                logger.error(f'No NSEC3 records were returned for {domain}; the zone may not use NSEC3')
+                return []
+            if queries % 100 == 0:
+                logger.info(f'{queries} queries sent, {len(chain.next_of)} hashes collected')
+    except KeyboardInterrupt:
+        logger.error('You have pressed Ctrl + C. Cracking the hashes collected so far.')
+    except (dns.exception.Timeout, OSError, EOFError) as e:
+        logger.error(f'NSEC3 collection stopped: {e!s}')
+
+    if not chain.next_of or chain.params is None:
+        logger.error('No NSEC3 hashes were collected')
+        return []
+
+    state = 'complete' if chain.complete() else 'incomplete'
+    salt, iterations, algorithm = chain.params
+    logger.info(f'Collected {len(chain.next_of)} NSEC3 hashes ({state} chain) with {queries} queries')
+    logger.info(f'NSEC3 parameters: algorithm {algorithm}, iterations {iterations}, salt {salt.hex() or "-"}')
+
+    cracked = {}
+    candidates = [domain]
+    try:
+        with open(dictfile) as fd:
+            candidates.extend(f'{line.strip()}.{domain}' for line in fd if line.strip())
+    except OSError as e:
+        logger.error(f'Failed to read dictionary file {dictfile}: {e}')
+    for name in candidates:
+        try:
+            hashed = chain.hash(name)
+        except ValueError, dns.exception.DNSException:
+            continue
+        if hashed in chain.next_of and hashed not in cracked:
+            cracked[hashed] = name
+
+    logger.info(f'Cracked {len(cracked)} of {len(chain.next_of)} hashes')
+    records = []
+    for hashed, name in sorted(cracked.items(), key=lambda item: item[1]):
+        resolved = res.get_ip(name)
+        if not resolved:
+            logger.info(f'\t NSEC3 {name} (no address records)')
+            records.append({'type': 'NSEC3', 'name': name, 'hash': hashed})
+        for type_, name_, value in resolved:
+            logger.info(f'\t {type_} {name_} {value}')
+            records.append({'type': type_, 'name': name_, 'target' if type_ == 'CNAME' else 'address': value})
+
+    for hashed in sorted(set(chain.next_of) - set(cracked)):
+        records.append(
+            {
+                'type': 'NSEC3',
+                'name': f'{hashed.lower()}.{domain}',
+                'hash': hashed,
+                'salt': salt.hex() or '-',
+                'iterations': str(iterations),
+                'algorithm': str(algorithm),
+            }
+        )
     return records
 
 
@@ -1800,7 +1987,8 @@ def build_parser() -> ArgumentParser:
         '--name_server',
         type=str,
         dest='ns_server',
-        help='Domain server to use. If none is given, the SOA of the target will be used. Multiple servers can be specified using a comma separated list.',
+        help='Domain server to use. If none is given, the SOA of the target will be used. Multiple servers can be specified using a comma separated list.\n'
+        'Encrypted transports: https://host/dns-query (DoH), tls://host[:port] (DoT), quic://host[:port] (DoQ).',
     )
     parser.add_argument(
         '-r',
@@ -1872,7 +2060,7 @@ def build_parser() -> ArgumentParser:
         '--threads',
         type=int,
         dest='threads',
-        help='Number of threads to use in reverse lookups, forward lookups, brute force and SRV record enumeration.',
+        help='Number of concurrent lookups for reverse lookups, forward lookups, brute force, TLD and SRV record enumeration (default 32).',
     )
     parser.add_argument(
         '--lifetime',
@@ -1926,7 +2114,12 @@ def build_parser() -> ArgumentParser:
     )
     parser.add_argument(
         '--disable_check_bindversion',
-        help='Disables check for BIND version on name servers',
+        help='Disables check for BIND version and NSID on name servers',
+        action='store_true',
+    )
+    parser.add_argument(
+        '--ddr',
+        help="Discover the system resolvers' Designated Resolvers (RFC 9462) and use their encrypted endpoints. Ignored with -n.",
         action='store_true',
     )
     parser.add_argument('-V', '--version', help='DNSrecon version', action='store_true')
@@ -1951,7 +2144,8 @@ Possible types:
               all with file containing the domains, file given with -D option.
 
     tld:      Remove the TLD of given domain and test against all TLDs registered in IANA.
-    zonewalk: Perform a DNSSEC zone walk using NSEC records.""",
+    zonewalk: Perform a DNSSEC zone walk using NSEC records.
+    nsec3:    Collect a zone's NSEC3 hashes and crack them with the dictionary given with -D.""",
     )
     return parser
 
@@ -2028,6 +2222,7 @@ def main():
         'caa': {'domain': True, 'dictionary': False},
         'rvl': {'domain': False, 'dictionary': False},
         'zonewalk': {'domain': True, 'dictionary': False},
+        'nsec3': {'domain': True, 'dictionary': True},
         'brt': {'domain': True, 'dictionary': True},
         'snoop': {'domain': False, 'dictionary': True},
     }
@@ -2077,6 +2272,9 @@ def main():
             sys.exit(1)
     elif arguments.domain:
         domain_list = [arguments.domain]
+    elif types and not any(type_map[t]['domain'] for t in types):
+        # Reverse lookups and cache snooping do not target a domain
+        domain_list = ['']
     else:
         # If no domain or input list is provided, exit
         logger.error('A domain name or an input list of domains is required.')
@@ -2155,7 +2353,23 @@ def main():
     spf_enum = arguments.s
     wildcard_filter = arguments.f
     proto = 'tcp' if arguments.tcp else 'udp'
-    ns_server = arguments.ns_server.split(',') if arguments.ns_server else []
+    ns_server = []
+    if arguments.ns_server:
+        try:
+            ns_server = [parse_nameserver(ns) for ns in arguments.ns_server.split(',') if ns.strip()]
+        except NameserverSpecError as e:
+            logger.error(f'Invalid name server: {e}')
+            sys.exit(1)
+    if arguments.ddr and ns_server:
+        logger.warning('--ddr only upgrades the system resolvers; it is ignored when -n is given.')
+    elif arguments.ddr:
+        # Designated resolvers depend on the system resolvers, not the target: discover once
+        ddr_helper = DnsHelper(domain_list[0], None, request_timeout, proto, recursion_desired=not arguments.disable_recurs)
+        if ddr_helper.try_ddr(request_timeout):
+            ns_server = list(ddr_helper._res.nameservers)
+            logger.info('DDR: using designated resolvers ' + ', '.join(str(ns) for ns in ns_server))
+        else:
+            logger.info('DDR: no verifiable designated resolvers found; using the system resolvers')
 
     if shodan_active and not do_shodan:
         logger.info('--shodan-active was provided without --shodan; active validation will not run.')
@@ -2174,6 +2388,7 @@ def main():
         res = DnsHelper(domain, ns_server, request_timeout, proto, recursion_desired=not arguments.disable_recurs)
 
         scan_info = [' '.join(sys.argv), str(datetime.datetime.now())]
+        domain_records_start = len(all_returned_records)
 
         for type_ in types:
             # Check if the scan type requires a domain
@@ -2298,6 +2513,11 @@ def main():
                     if do_output:
                         all_returned_records.extend(zonewalk_result)
 
+                elif type_ == 'nsec3':
+                    nsec3_records = nsec3_enum(res, domain, dictionary, request_timeout)
+                    if do_output:
+                        all_returned_records.extend(nsec3_records)
+
                 else:
                     logger.error(f'{type_}: This type of scan is not in the list.')
 
@@ -2316,6 +2536,11 @@ Increase the timeout from {request_timeout} seconds to a higher number with --li
             except httpx.HTTPError as e:
                 logger.error(f'{type_}: external source request failed: {e!s} — continuing to next scan type')
                 continue  # Continue with the next scan type
+
+        # Tag records with the scanned domain so XML/CSV/DB output keeps them
+        for record in all_returned_records[domain_records_start:]:
+            if isinstance(record, dict):
+                record.setdefault('domain', domain)
 
         logger.info(f'Completed enumeration for domain: {domain}\n')
 

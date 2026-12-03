@@ -68,6 +68,7 @@ def _answer(qname, rdtype, rrsets):
     # A resolver parses the response from the wire, which builds the message's
     # RRset index; reproduce that instead of handing over a hand-built message.
     wire_response = dns.message.from_wire(response.to_wire())
+    assert isinstance(wire_response, dns.message.QueryMessage)  # what Answer expects
     question = query.question[0]
     return dns.resolver.Answer(question.name, question.rdtype, question.rdclass, wire_response)
 

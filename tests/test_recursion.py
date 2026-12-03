@@ -33,6 +33,7 @@ def test_get_soa_recursion_disabled(mock_get_answers, mock_udp, mock_make_query)
     mock_response = MagicMock()
     mock_response.answer = []
     mock_response.authority = []
+    mock_response.flags = 0  # not truncated, so no TCP retry
     mock_udp.return_value = mock_response
     mock_get_answers.return_value = []
 

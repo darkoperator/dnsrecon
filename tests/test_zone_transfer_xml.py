@@ -81,17 +81,25 @@ for _zone in ZONES.values():
         A_MAP[str(_name)] = [rdata.address for rdata in _rdataset]
 
 
-def _xfr_stream(origin_text):
-    """The message stream ``dns.query.xfr`` yields for one zone, as a real wire round trip."""
-    origin = dns.name.from_text(origin_text)
+def _axfr_messages(zone, origin):
+    """A well-formed AXFR response for zone (SOA first and last), as a real wire round trip."""
+    soa = None
     rrsets = []
-    for name, rdataset in ZONES[origin_text].iterate_rdatasets():
+    for name, rdataset in zone.iterate_rdatasets():
         rrset = dns.rrset.RRset(name, rdataset.rdclass, rdataset.rdtype)
         rrset.update(rdataset)
-        rrsets.append(rrset)
+        if rdataset.rdtype == dns.rdatatype.SOA:
+            soa = rrset
+        else:
+            rrsets.append(rrset)
     message = dns.message.Message(id=0)
-    message.answer = rrsets
+    message.answer = [soa, *rrsets, soa]
     return [dns.message.from_wire(message.to_wire(), xfr=True, origin=origin)]
+
+
+def _xfr_stream(origin_text):
+    """The message stream ``dns.query.xfr`` yields for one zone."""
+    return _axfr_messages(ZONES[origin_text], dns.name.from_text(origin_text))
 
 
 class Transport:
@@ -217,3 +225,52 @@ def test_empty_discovery_still_returns_an_empty_list(transport):
     assert transport.tcp_open is True
     assert _transfer('example.com') == []
     assert _domain_records(dns_record_from_dict([], SCAN_INFO, ['example.com'])) == {'example.com': []}
+
+
+IN_ZONE_TEXT = (
+    'example.org. 3600 IN SOA ns1.example.org. hostmaster.example.org. (1 7200 3600 1209600 3600)\n'
+    'example.org. 3600 IN NS ns1.sub.example.org.\n'
+    'example.org. 3600 IN MX 10 mail.example.org.\n'
+    'example.org. 3600 IN A 192.0.2.1\n'
+    'www.example.org. 3600 IN CNAME web.example.org.\n'
+    '_sip._tcp.example.org. 3600 IN SRV 0 0 5060 sip.example.org.\n'
+)
+IN_ZONE_A = {
+    'ns1.example.org': '192.0.2.53',
+    'ns1.sub.example.org': '192.0.2.54',
+    'mail.example.org': '192.0.2.20',
+    'web.example.org': '192.0.2.30',
+    'sip.example.org': '192.0.2.40',
+}
+
+
+def test_in_zone_names_are_made_absolute(monkeypatch):
+    """from_wire() relativizes names; owners and targets must be absolute again before use."""
+    origin = dns.name.from_text('example.org.')
+    zone = dns.zone.from_text(IN_ZONE_TEXT, origin=origin, relativize=False)
+    stream = _axfr_messages(zone, origin)
+
+    monkeypatch.setattr(dns.query, 'xfr', lambda where, domain, **kwargs: iter(stream))
+    monkeypatch.setattr(DnsHelper, 'check_tcp_dns', lambda self, address: True)
+    monkeypatch.setattr(DnsHelper, 'get_soa', lambda self: [['SOA', 'ns1.example.org', NS_IP]])
+    monkeypatch.setattr(DnsHelper, 'get_ns', lambda self: [])
+    # Strict resolver: only absolute names resolve, so a relative 'mail' would find nothing.
+    monkeypatch.setattr(
+        DnsHelper,
+        'get_ip',
+        lambda self, hostname: [['A', hostname, IN_ZONE_A[hostname]]] if hostname in IN_ZONE_A else [],
+    )
+
+    rows = DnsHelper('example.org', NS_IP, 3.0, 'tcp').zone_transfer()
+    by_type = {}
+    for row in rows:
+        by_type.setdefault(row['type'], []).append(row)
+
+    assert by_type['SOA'][0]['mname'] == 'ns1.example.org'
+    assert by_type['NS'][0]['target'] == 'ns1.sub.example.org'
+    assert by_type['MX'][0]['name'] == 'example.org'
+    assert by_type['MX'][0]['exchange'] == 'mail.example.org'
+    assert by_type['A'][0]['name'] == 'example.org'
+    assert (by_type['CNAME'][0]['name'], by_type['CNAME'][0]['target']) == ('www.example.org', 'web.example.org')
+    assert by_type['SRV'][0]['name'] == '_sip._tcp.example.org'
+    assert (by_type['SRV'][0]['target'], by_type['SRV'][0]['address']) == ('sip.example.org', '192.0.2.40')

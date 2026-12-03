@@ -64,7 +64,7 @@ class ShodanSdkClient:
             return
 
         try:
-            import shodan as shodan_sdk  # type: ignore[import-not-found]
+            import shodan as shodan_sdk  # ty: ignore[import-not-found]  (optional SDK)
         except ImportError as e:
             raise ShodanClientError('The `shodan` Python SDK is not installed') from e
 

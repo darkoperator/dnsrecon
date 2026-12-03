@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 
 #    Unit test for DNSRecon's dnshelper library
 #    Author: Filippo Lauria (@filippolauria)

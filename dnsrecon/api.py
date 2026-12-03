@@ -4,6 +4,7 @@ import traceback
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
@@ -17,6 +18,7 @@ from dnsrecon.cli import (
     brute_srv,
     brute_tlds,
     check_bindversion,
+    check_nsid,
     check_nxdomain_hijack,
     check_recursive,
     check_wildcard,
@@ -141,7 +143,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # ty
 
 # Add CORS middleware
 app.add_middleware(
-    CORSMiddleware,  # ty:ignore[invalid-argument-type]
+    CORSMiddleware,
     allow_origins=['*'],
     allow_credentials=True,
     allow_methods=['*'],
@@ -247,7 +249,7 @@ async def get_capabilities(request: Request) -> Response:
             'brute_reverse - Reverse DNS lookup',
             'zone_walk - DNS zone walking',
             'wildcard_check - Wildcard DNS detection',
-            'bind_version - BIND version detection',
+            'bind_version - BIND version and NSID detection',
             'recursive_check - Recursive DNS server check',
             'axfr_test - Zone transfer testing',
             'caa_records - CAA record lookup',
@@ -325,7 +327,8 @@ async def general_enumeration(
         shodan_api_key = shodan_api_key_header or os.getenv('SHODAN_API_KEY')
 
         # Perform general enumeration
-        results = general_enum(
+        results = await run_in_threadpool(
+            general_enum,
             res=res,
             domain=domain,
             do_axfr=do_axfr,
@@ -340,6 +343,7 @@ async def general_enumeration(
             zw=zw,
             request_timeout=request_timeout,
             thread_num=thread_num,
+            interactive=False,
         )
 
         # Process results into a response format
@@ -428,13 +432,15 @@ async def brute_force_domain(
 
         wordlist = resolve_wordlist_path(wordlist, 'subdomains-top1mil-5000.txt')
 
-        results = brute_domain(
+        results = await run_in_threadpool(
+            brute_domain,
             res=res,
             dictfile=wordlist,
             dom=domain,
-            filter_=None,
+            filter_=filter_wildcards,
             verbose=False,
-            ignore_wildcard=not filter_wildcards,
+            # Never prompt on the server's stdin; wildcard hits are filtered via filter_
+            ignore_wildcard=True,
             thread_num=thread_num,
         )
 
@@ -523,7 +529,7 @@ async def brute_force_reverse(
         res = DnsHelper('example.com', recursion_desired=recursion_desired)  # Domain not used for reverse lookups
 
         # Perform reverse brute force
-        results = brute_reverse(res=res, ip_list=ip_list, verbose=False, thread_num=thread_num)
+        results = await run_in_threadpool(brute_reverse, res=res, ip_list=ip_list, verbose=False, thread_num=thread_num)
 
         # Process results
         records = []
@@ -587,11 +593,11 @@ async def wildcard_check(
 
         res = DnsHelper(domain)
 
-        wildcard_ips = check_wildcard(res, domain)
+        wildcard_ips = await run_in_threadpool(check_wildcard, res, domain)
 
         wildcard_enabled = bool(wildcard_ips)
-        if not wildcard_ips:
-            wildcard_ips = []
+        # check_wildcard() returns a set, which JSON cannot encode
+        wildcard_ips = sorted(wildcard_ips) if wildcard_ips else []
 
         return JSONResponse({'domain': domain, 'wildcard_enabled': wildcard_enabled, 'wildcard_ips': wildcard_ips})
 
@@ -653,7 +659,7 @@ async def brute_force_srv(
         res = DnsHelper(domain, recursion_desired=recursion_desired)
 
         # Perform SRV enumeration
-        results = brute_srv(res=res, domain=domain, verbose=False, thread_num=thread_num)
+        results = await run_in_threadpool(brute_srv, res=res, domain=domain, verbose=False, thread_num=thread_num)
 
         srv_records = []
 
@@ -728,7 +734,7 @@ async def brute_force_tlds(
         res = DnsHelper(domain, recursion_desired=recursion_desired)
 
         # Perform TLD enumeration
-        results = brute_tlds(res=res, domain=domain, verbose=False, thread_num=thread_num)
+        results = await run_in_threadpool(brute_tlds, res=res, domain=domain, verbose=False, thread_num=thread_num)
 
         tld_records = []
 
@@ -800,7 +806,7 @@ async def axfr_test(
         res = DnsHelper(domain)
 
         # Perform zone transfer test
-        results = res.zone_transfer()
+        results = await run_in_threadpool(res.zone_transfer)
 
         # Process results
         records = []
@@ -880,7 +886,7 @@ async def caa_records(
 
         res = DnsHelper(domain)
 
-        results = res.get_caa()
+        results = await run_in_threadpool(res.get_caa)
 
         caa_records_list = []
 
@@ -951,7 +957,7 @@ async def cache_snoop(
         res = DnsHelper('example.com')  # Domain not critical for cache snooping
 
         # Perform cache snooping
-        results = in_cache(res=res, dict_file=wordlist, ns=nameserver)
+        results = await run_in_threadpool(in_cache, res=res, dict_file=wordlist, ns=nameserver)
 
         cached_records = []
 
@@ -1022,7 +1028,7 @@ async def zone_walk(
         res = DnsHelper(domain)
 
         # Perform DNSSEC zone walking
-        results = ds_zone_walk(res=res, domain=domain, request_timeout=timeout)
+        results = await run_in_threadpool(ds_zone_walk, res=res, domain=domain, request_timeout=timeout)
 
         zone_walk_records = []
 
@@ -1058,6 +1064,7 @@ class BindVersionResponse(BaseModel):
     nameserver: str = Field(..., description='Name server tested')
     bind_version: str = Field(..., description='BIND version detected (if any)')
     version_detected: bool = Field(..., description='Whether BIND version was successfully detected')
+    nsid: str | None = Field(None, description='Name Server Identifier (RFC 5001) reported by the server, if any')
 
 
 @app.get(
@@ -1095,12 +1102,20 @@ async def bind_version(
         res = DnsHelper('example.com')
 
         # Check BIND version
-        version_info = check_bindversion(res=res, ns_server=nameserver, timeout=timeout)
+        version_info = await run_in_threadpool(check_bindversion, res=res, ns_server=nameserver, timeout=timeout)
+        nsid = await run_in_threadpool(check_nsid, res=res, ns_server=nameserver, timeout=timeout)
 
         version_detected = bool(version_info)
         bind_version = version_info if version_info else 'Version not detected'
 
-        return JSONResponse({'nameserver': nameserver, 'bind_version': bind_version, 'version_detected': version_detected})
+        return JSONResponse(
+            {
+                'nameserver': nameserver,
+                'bind_version': bind_version,
+                'version_detected': version_detected,
+                'nsid': nsid or None,
+            }
+        )
 
     except HTTPException as e:
         raise e
@@ -1159,7 +1174,7 @@ async def recursive_check(
         res = DnsHelper('example.com')
 
         # Check recursion
-        recursion_result = check_recursive(res=res, ns_server=nameserver, timeout=timeout)
+        recursion_result = await run_in_threadpool(check_recursive, res=res, ns_server=nameserver, timeout=timeout)
 
         recursive_enabled = bool(recursion_result)
         test_result = recursion_result if recursion_result else 'Recursion not enabled or test failed'
@@ -1219,7 +1234,7 @@ async def nxdomain_hijack(
         if not nameserver:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Name server is required')
 
-        hijack_result = check_nxdomain_hijack(nameserver=nameserver)
+        hijack_result = await run_in_threadpool(check_nxdomain_hijack, nameserver=nameserver)
 
         hijack_detected = bool(hijack_result)
         hijack_details = hijack_result if hijack_result else 'No NXDOMAIN hijacking detected'

@@ -17,7 +17,7 @@ This script provides the ability to perform:
 # Installation
 
 ## Requirements
-DNSRecon requires Python 3.12 or higher.
+DNSRecon requires Python 3.14 or higher.
 
 ## Using uv (Recommended)
 
@@ -66,6 +66,37 @@ uv run ruff check
 ```
 ```bash
 uv run ruff format
+```
+
+## Encrypted Name Servers
+
+`-n` accepts DNS over TLS, HTTPS and QUIC endpoints as well as plain IP addresses:
+
+```bash
+uv run dnsrecon -d example.com -n tls://1.1.1.1
+```
+```bash
+uv run dnsrecon -d example.com -n https://cloudflare-dns.com/dns-query
+```
+```bash
+uv run dnsrecon -d example.com -n quic://dns.adguard-dns.com
+```
+
+DNS over TLS works out of the box. DNS over HTTPS and QUIC need optional dependencies:
+`uv sync --extra doh --extra doq` (or `pip install "dnsrecon[doh,doq]"`).
+Without `-n`, `--ddr` asks the system resolvers for their Designated Resolvers (RFC 9462)
+and switches to their encrypted endpoints when they can be verified.
+
+## NSEC3 Enumeration
+
+Zones signed with NSEC3 cannot be walked like NSEC zones, but their hashed names can be
+collected and cracked offline. `-t nsec3` queries names that hash into the gaps of the chain
+seen so far until the chain is complete (or a query budget is used up), then hashes every word
+of the dictionary (`-D`) under the zone and resolves the matches. Hashes that were not cracked
+are included in the output (with salt and iterations) for offline cracking:
+
+```bash
+uv run dnsrecon -d example.com -t nsec3 -D subdomains.txt --json nsec3.json
 ```
 
 ## Shodan Netblock Expansion

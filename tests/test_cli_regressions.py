@@ -1,6 +1,15 @@
 """Regression tests for remaining enum bugs."""
+import json
 import sqlite3
+import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from xml.etree import ElementTree
+
+import dns.message
+import dns.name
+import dns.rrset
+import pytest
 
 from dnsrecon import cli
 
@@ -77,3 +86,100 @@ def test_brute_srv_tags_records_with_domain():
     records = cli.brute_srv(res, 'example.com', thread_num=1)
     assert records
     assert all(r['domain'] == 'example.com' for r in records)
+
+
+def _run_main(monkeypatch, argv):
+    monkeypatch.setattr(sys, 'argv', ['dnsrecon', *argv])
+    monkeypatch.setattr(cli, 'logger', MagicMock())  # avoid writing ~/.config/dnsrecon/dnsrecon.log
+    monkeypatch.setattr(cli, 'CONFIG', cli.CONFIG.copy())
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    return exit_info.value.code
+
+
+def test_reverse_lookup_runs_without_domain(monkeypatch, tmp_path):
+    json_path = tmp_path / 'out.json'
+    ptr = {'type': 'PTR', 'name': 'host.example.com', 'address': '192.0.2.1'}
+    with patch('dnsrecon.cli.DnsHelper'), patch('dnsrecon.cli.brute_reverse', return_value=[ptr]) as mock_rvl:
+        assert _run_main(monkeypatch, ['-r', '192.0.2.0/31', '--json', str(json_path)]) == 0
+    assert mock_rvl.called
+    rows = json.loads(json_path.read_text())
+    assert rows[1]['name'] == 'host.example.com'
+
+
+def test_brute_force_records_reach_xml(monkeypatch, tmp_path):
+    """brute_domain() rows carry no 'domain'; main() must tag them or XML drops them."""
+    xml_path = tmp_path / 'out.xml'
+    found = [{'type': 'A', 'name': 'www.example.com', 'address': '192.0.2.10'}]
+    with patch('dnsrecon.cli.DnsHelper'), patch('dnsrecon.cli.brute_domain', return_value=found):
+        assert _run_main(monkeypatch, ['-d', 'example.com', '-t', 'brt', '--xml', str(xml_path)]) == 0
+    records = ElementTree.parse(xml_path).getroot().findall("domain[@domain_name='example.com']/record")
+    assert [r.get('name') for r in records] == ['www.example.com']
+
+
+def test_in_cache_records_are_plain_strings(tmp_path):
+    names = tmp_path / 'names.txt'
+    names.write_text('www.example.com\n')
+    response = dns.message.make_response(dns.message.make_query('www.example.com', 'A'))
+    response.answer.append(dns.rrset.from_text('www.example.com.', 60, 'IN', 'CNAME', 'web.example.com.'))
+    response.answer.append(dns.rrset.from_text('web.example.com.', 60, 'IN', 'A', '192.0.2.10'))
+    res = MagicMock()
+    res.query.return_value = response
+
+    records = cli.in_cache(res, str(names), '192.0.2.53')
+
+    assert records[0] == {'name': 'www.example.com', 'ttl': 60, 'type': 'CNAME', 'target': 'web.example.com'}
+    assert records[1]['name'] == 'web.example.com'
+    json.dumps(records)
+    cli.make_csv(records)
+
+
+def test_dns_sec_check_handles_revoked_ksk():
+    """DNSKEY flags other than 256/257 (e.g. revoked KSK 385) must not leave key_type unset."""
+    res = MagicMock()
+    res._res.nameservers = ['192.0.2.53']
+    res.resolve.return_value = [SimpleNamespace(flags=385, algorithm=13, key=b'\x01')]
+    with patch('dnsrecon.cli.get_nsec_type', return_value='NSEC'):
+        cli.dns_sec_check('example.com', res)
+
+
+def test_lookup_next_queries_txt_for_spf_names():
+    res = MagicMock()
+    res.get_txt.return_value = [['TXT', '_spf.example.com', 'v=spf1 -all']]
+    records = cli.lookup_next('_spf.example.com', res)
+    res.get_txt.assert_called_once_with('_spf.example.com')
+    assert records == [{'type': 'TXT', 'name': '_spf.example.com', 'strings': 'v=spf1 -all'}]
+
+
+def test_zone_walk_follows_chain_past_deep_names():
+    """NSEC chain example.com -> _sip._tcp.example.com -> mail.example.com must reach mail."""
+    chain_next = {'_sip': 'mail.example.com.', 'mail': 'example.com.'}
+
+    def fake_a_answer(res, target, ns, timeout):
+        target = dns.name.from_text(str(target))
+        text = target.to_text()
+        key = next((k for k in chain_next if k in text), None)
+        nxt = chain_next[key] if key else '_sip._tcp.example.com.'
+        response = dns.message.make_response(dns.message.make_query(target, 'A'))
+        response.authority.append(dns.rrset.from_text(target, 60, 'IN', 'NSEC', f'{nxt} A RRSIG NSEC'))
+        return response
+
+    res = MagicMock()
+    res.get_soa.return_value = []
+    res._res.nameservers = ['192.0.2.53']
+    res._res.timeout = 1.0
+    with patch('dnsrecon.cli.get_a_answer', side_effect=fake_a_answer), \
+            patch('dnsrecon.cli.lookup_next', return_value=[]) as mock_lookup:
+        cli.ds_zone_walk(res, 'example.com', 1.0)
+
+    walked = {c.args[0] for c in mock_lookup.call_args_list}
+    assert walked == {'example.com', '_sip._tcp.example.com', 'mail.example.com'}
+
+
+def test_whois_ips_non_interactive_skips_prompt():
+    ranges = [{'start': '192.0.2.0', 'end': '192.0.2.1', 'orgname': 'TEST'}]
+    with patch('dnsrecon.cli.sys.stdin') as stdin, patch('dnsrecon.cli.brute_reverse', return_value=[]) as mock_rvl:
+        stdin.isatty.return_value = True
+        cli.whois_ips(MagicMock(), [], whois_ranges=ranges, interactive=False)
+    stdin.readline.assert_not_called()
+    assert mock_rvl.called
