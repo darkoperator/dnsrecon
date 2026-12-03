@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [1.7.0] - 2026-12-03
 
 ### Added
 - Accepted encrypted name servers in `-n`: `tls://host[:port]` (DNS over TLS), `https://host/dns-query` (DNS over HTTPS, `doh` extra) and `quic://host[:port]` (DNS over QUIC, `doq` extra), using dnspython's `dns.nameserver` classes.
@@ -12,6 +12,7 @@
 - Added a `dnsrecon(1)` man page (`man/dnsrecon.1`), based on the Debian package's page. Its synopsis and options are generated from the CLI parser by `tools/generate_manpage.py`, it is installed to `share/man/man1` with the package, and the `Man page` workflow regenerates it on release tags and CLI changes.
 
 ### Changed
+- Bumped DNSRecon version to `1.7.0`.
 - **Python 3.14 is now the minimum supported version** (was 3.12). The code was modernised with `pyupgrade --py314-plus` and ruff's `py314` target (PEP 758 unparenthesized `except`, PEP 649 deferred annotations); CI tests on 3.14.
 - Zone transfers are received with dnspython's `dns.xfr.Inbound`, which validates the stream, drops out-of-zone glue and caps the transfer size with a `TransactionLimiter` (1,000,000 rdatasets).
 - Brute force, reverse lookup and TLD scans resolve through dnspython's asyncio resolver; `--threads` now sets the number of concurrent lookups (default 32).
@@ -134,6 +135,7 @@
 ### Fixed
 - Resolved issue #432 to actually fix python 3.14 support. ([880e76b](https://github.com/darkoperator/dnsrecon/commit/880e76b))
 
+[1.7.0]: https://github.com/darkoperator/dnsrecon/compare/1.6.3...1.7.0
 [1.6.3]: https://github.com/darkoperator/dnsrecon/compare/1.6.2...1.6.3
 [1.6.2]: https://github.com/darkoperator/dnsrecon/compare/1.6.1...1.6.2
 [1.6.1]: https://github.com/darkoperator/dnsrecon/compare/1.6.0...1.6.1

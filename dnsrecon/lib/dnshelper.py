@@ -18,6 +18,7 @@
 
 import asyncio
 import concurrent.futures
+import importlib.util
 import ipaddress
 import random
 import socket
@@ -197,10 +198,8 @@ def parse_nameserver(spec):
         port = parts.port or 853
         if scheme == 'tls':
             return dns.nameserver.DoTNameserver(address, port, hostname=hostname)
-        try:
-            import aioquic  # noqa: F401
-        except ImportError as e:
-            raise NameserverSpecError('DNS over QUIC needs the optional dependencies: pip install "dnsrecon[doq]"') from e
+        if importlib.util.find_spec('aioquic') is None:
+            raise NameserverSpecError('DNS over QUIC needs the optional dependencies: pip install "dnsrecon[doq]"')
         return dns.nameserver.DoQNameserver(address, port, server_hostname=hostname)
     raise NameserverSpecError(f'unsupported name server scheme {scheme!r} in {spec} (use https://, tls:// or quic://)')
 
