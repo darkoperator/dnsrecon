@@ -6,6 +6,8 @@
 - Added a `dnsrecon(1)` man page (`man/dnsrecon.1`), based on the Debian package's page. Its synopsis and options are generated from the CLI parser by `tools/generate_manpage.py`, it is installed to `share/man/man1` with the package, and the `Man page` workflow regenerates it on release tags and CLI changes.
 
 ### Fixed
+- Preserved CNAME targets in CSV and SQLite reports when the record stores the target under `address`, as `general_enum()` does.
+- Preserved standalone SRV records in XML output and their domain in CSV, JSON and SQLite reports by tagging `brute_srv()` results with the scanned domain.
 - Preserved `type` on records rendered by `make_csv()`, so the JSON output written afterwards keeps the field for CAA and other uncommon types.
 - Preserved zone-transfer records in XML output by tagging returned rows with their zone.
 - Added missing `time` import so TLD brute force no longer raises `NameError` when estimating duration.
