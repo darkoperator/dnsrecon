@@ -119,8 +119,8 @@ def process_range(arg):
     """
     ip_list = []
 
-    # De-duplicate but keep the order the user asked for
-    ranges_raw_list = list(dict.fromkeys(arg.strip().split(',')))
+    # Tolerate spaces around the commas and drop blanks and repeated entries, keeping the order given
+    ranges_raw_list = list(dict.fromkeys(entry.strip() for entry in arg.split(',') if entry.strip()))
     for entry in ranges_raw_list:
         try:
             if '/' in entry:
@@ -129,14 +129,17 @@ def process_range(arg):
 
             elif '-' in entry:
                 # If range, expand to individual IPs
-                start, end = entry.split('-')
+                start, end = (part.strip() for part in entry.split('-'))
+                if netaddr.IPAddress(start) > netaddr.IPAddress(end):
+                    raise ValueError('the range ends before it starts')
                 ip_list.extend(list(netaddr.iter_iprange(start, end)))
             else:
                 logger.error(f'Range: {entry} provided is not valid')
         except Exception as e:
             logger.error(f'Error processing range: {entry} - {e}')
 
-    return ip_list
+    # Overlapping entries would otherwise be looked up more than once
+    return list(dict.fromkeys(ip_list))
 
 
 def process_spf_data(res, data, processed_includes=None, max_addresses=65536):
@@ -733,7 +736,9 @@ def brute_domain(
 
     try:
         with open(dictfile) as fd:
-            targets = [f'{line.strip()}.{dom.strip()}' for line in fd]
+            suffix = dom.strip().rstrip('.')
+            words = (line.strip() for line in fd)
+            targets = list(dict.fromkeys(f'{word}.{suffix}' for word in words if word and not word.startswith('#')))
             if verbose:
                 for target in targets:
                     logger.info(f'Trying {target}')
@@ -780,9 +785,15 @@ def in_cache(res, dict_file, ns):
     with open(dict_file) as f:
         for zone in f:
             dom_to_query = zone.strip()
-            query = dns.message.make_query(dom_to_query, dns.rdatatype.A, dns.rdataclass.IN)
-            query.flags ^= dns.flags.RD
-            answer = res.query(query, ns)
+            if not dom_to_query or dom_to_query.startswith('#'):
+                continue
+            try:
+                query = dns.message.make_query(dom_to_query, dns.rdatatype.A, dns.rdataclass.IN)
+                query.flags ^= dns.flags.RD
+                answer = res.query(query, ns)
+            except (dns.exception.DNSException, OSError) as e:
+                logger.error(f'Cache snooping query for {dom_to_query} failed: {e}')
+                continue
 
             for an in answer.answer:
                 for rcd in an:
@@ -2283,8 +2294,8 @@ def main():
         if not os.path.isfile(arguments.input_list):
             logger.error(f"Input list file '{arguments.input_list}' does not exist.")
             sys.exit(1)
-        with open(arguments.input_list) as f:
-            domain_list = [line.strip() for line in f if line.strip()]
+        with open(arguments.input_list, encoding='utf-8-sig') as f:
+            domain_list = [line.strip() for line in f if line.strip() and not line.strip().startswith('#')]
         if not domain_list:
             logger.error(f"No domains found in the input list file '{arguments.input_list}'.")
             sys.exit(1)
