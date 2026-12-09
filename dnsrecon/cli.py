@@ -17,7 +17,9 @@
 #    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 import base64
 import bisect
+import csv
 import datetime
+import io
 import ipaddress
 import json
 import os
@@ -117,7 +119,8 @@ def process_range(arg):
     """
     ip_list = []
 
-    ranges_raw_list = list(set(arg.strip().split(',')))
+    # De-duplicate but keep the order the user asked for
+    ranges_raw_list = list(dict.fromkeys(arg.strip().split(',')))
     for entry in ranges_raw_list:
         try:
             if '/' in entry:
@@ -1011,7 +1014,14 @@ def create_db(db):
 
 
 def make_csv(data):
-    csv_data = 'Domain,Type,Name,Address,Target,Port,String\n'
+    """
+    Build CSV output with the csv module so commas, quotes and newlines inside
+    record values (TXT strings especially) cannot shift or split columns.
+    """
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator='\n')
+    writer.writerow(['Domain', 'Type', 'Name', 'Address', 'Target', 'Port', 'String'])
+
     for record_tmp in data:
         record = record_tmp
         # make sure that we are working with a dictionary.
@@ -1022,50 +1032,57 @@ def make_csv(data):
 
         domain = record.get('domain', '')
         type_ = record['type'].upper()
-        csv_data += f'{domain},{type_},'
 
         if type_ in ['PTR', 'A', 'AAAA', 'NS', 'SOA', 'MX']:
             if type_ in ['PTR', 'A', 'AAAA']:
-                csv_data += record.get('name', '')
+                name = record.get('name', '')
             elif type_ == 'NS':
-                csv_data += record.get('target', '')
+                name = record.get('target', '')
             elif type_ == 'SOA':
-                csv_data += record.get('mname', '')
+                name = record.get('mname', '')
             elif type_ == 'MX':
-                csv_data += record.get('exchange', '')
+                name = record.get('exchange', '')
 
-            csv_data += ',' + record.get('address', '') + (',' * 3) + '\n'
+            writer.writerow([domain, type_, name, record.get('address', ''), '', '', ''])
 
         elif type_ in ['TXT', 'SPF']:
+            name = ''
             if 'zone_server' not in record:
                 if type_ == 'SPF':
-                    csv_data += record.get('domain', '')
+                    name = record.get('domain', '')
                 else:
-                    csv_data += record.get('name', '')
+                    name = record.get('name', '')
 
-            csv_data += (',' * 4) + f"'{record.get('strings', '')}'\n"
+            writer.writerow([domain, type_, name, '', '', '', f"'{record.get('strings', '')}'"])
 
         elif type_ == 'SRV':
-            items = [
+            writer.writerow([
+                domain,
+                type_,
                 record.get('name', ''),
                 record.get('address', ''),
                 record.get('target', ''),
                 record.get('port', ''),
-            ]
-            csv_data += ','.join(items) + ',\n'
+                '',
+            ])
 
         elif type_ == 'CNAME':
-            csv_data += record.get('name', '') + (',' * 2)
-            csv_data += record.get('target', record.get('address', ''))
-
-            csv_data += (',' * 2) + '\n'
+            writer.writerow([
+                domain,
+                type_,
+                record.get('name', ''),
+                '',
+                record.get('target', record.get('address', '')),
+                '',
+                '',
+            ])
 
         else:
             # Handle not common records
             s = '; '.join([f'{k}={v}' for k, v in record.items() if k != 'type'])
-            csv_data += (',' * 4) + f"'{s}'\n"
+            writer.writerow([domain, type_, '', '', '', '', f"'{s}'"])
 
-    return csv_data
+    return buffer.getvalue()
 
 
 def write_json(jsonfile, data, scan_info):
@@ -1074,8 +1091,8 @@ def write_json(jsonfile, data, scan_info):
     JSON file.
     """
     scaninfo = {'type': 'ScanInfo', 'arguments': scan_info[0], 'date': scan_info[1]}
-    data.insert(0, scaninfo)
-    json_data = json.dumps(data, sort_keys=True, indent=4, separators=(',', ': '))
+    # Do not mutate the caller's list: the other writers share it
+    json_data = json.dumps([scaninfo, *data], sort_keys=True, indent=4, separators=(',', ': '))
     write_to_file(json_data, jsonfile)
 
 
@@ -1112,8 +1129,9 @@ def write_db(db, data):
             params = (domain, record_type, n.get('exchange', ''), n.get('address', ''))
 
         elif re.match(r'TXT', record_type):
-            query = 'insert into data( domain, type, text) values( ?, ?, ? )'
-            params = (domain, record_type, n.get('strings', ''))
+            # Keep the name: _dmarc/_domainkey rows are useless without it
+            query = 'insert into data( domain, type, name, text) values( ?, ?, ?, ? )'
+            params = (domain, record_type, n.get('name', ''), n.get('strings', ''))
 
         elif re.match(r'SPF', record_type):
             query = 'insert into data( domain, type, text) values( ?, ?, ? )'

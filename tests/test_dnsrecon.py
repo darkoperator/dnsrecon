@@ -529,8 +529,8 @@ def test_write_db_parameterizes_dns_controlled_values():
         cli.write_db('test.db', [record])
 
     assert cursor.execute.call_args[0] == (
-        'insert into data( domain, type, text) values( ?, ?, ? )',
-        ('example.com', 'TXT', malicious_text),
+        'insert into data( domain, type, name, text) values( ?, ?, ?, ? )',
+        ('example.com', 'TXT', '', malicious_text),
     )
     assert record == {'domain': 'example.com', 'type': 'TXT', 'strings': malicious_text}
 
