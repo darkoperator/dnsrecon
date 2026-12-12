@@ -195,7 +195,10 @@ def parse_nameserver(spec):
         if not parts.hostname:
             raise NameserverSpecError(f'missing host in name server {spec}')
         address, hostname = _host_and_address(parts.hostname)
-        port = parts.port or 853
+        try:
+            port = parts.port or 853
+        except ValueError as e:
+            raise NameserverSpecError(f'invalid port in name server {spec}: {e}') from e
         if scheme == 'tls':
             return dns.nameserver.DoTNameserver(address, port, hostname=hostname)
         if importlib.util.find_spec('aioquic') is None:

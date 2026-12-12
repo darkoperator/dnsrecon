@@ -17,7 +17,9 @@
 #    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 import base64
 import bisect
+import csv
 import datetime
+import io
 import ipaddress
 import json
 import os
@@ -117,7 +119,8 @@ def process_range(arg):
     """
     ip_list = []
 
-    ranges_raw_list = list(set(arg.strip().split(',')))
+    # Tolerate spaces around the commas and drop blanks and repeated entries, keeping the order given
+    ranges_raw_list = list(dict.fromkeys(entry.strip() for entry in arg.split(',') if entry.strip()))
     for entry in ranges_raw_list:
         try:
             if '/' in entry:
@@ -126,14 +129,17 @@ def process_range(arg):
 
             elif '-' in entry:
                 # If range, expand to individual IPs
-                start, end = entry.split('-')
+                start, end = (part.strip() for part in entry.split('-'))
+                if netaddr.IPAddress(start) > netaddr.IPAddress(end):
+                    raise ValueError('the range ends before it starts')
                 ip_list.extend(list(netaddr.iter_iprange(start, end)))
             else:
                 logger.error(f'Range: {entry} provided is not valid')
         except Exception as e:
             logger.error(f'Error processing range: {entry} - {e}')
 
-    return ip_list
+    # Overlapping entries would otherwise be looked up more than once
+    return list(dict.fromkeys(ip_list))
 
 
 def process_spf_data(res, data, processed_includes=None, max_addresses=65536):
@@ -730,7 +736,9 @@ def brute_domain(
 
     try:
         with open(dictfile) as fd:
-            targets = [f'{line.strip()}.{dom.strip()}' for line in fd]
+            suffix = dom.strip().rstrip('.')
+            words = (line.strip() for line in fd)
+            targets = list(dict.fromkeys(f'{word}.{suffix}' for word in words if word and not word.startswith('#')))
             if verbose:
                 for target in targets:
                     logger.info(f'Trying {target}')
@@ -777,9 +785,15 @@ def in_cache(res, dict_file, ns):
     with open(dict_file) as f:
         for zone in f:
             dom_to_query = zone.strip()
-            query = dns.message.make_query(dom_to_query, dns.rdatatype.A, dns.rdataclass.IN)
-            query.flags ^= dns.flags.RD
-            answer = res.query(query, ns)
+            if not dom_to_query or dom_to_query.startswith('#'):
+                continue
+            try:
+                query = dns.message.make_query(dom_to_query, dns.rdatatype.A, dns.rdataclass.IN)
+                query.flags ^= dns.flags.RD
+                answer = res.query(query, ns)
+            except (dns.exception.DNSException, OSError) as e:
+                logger.error(f'Cache snooping query for {dom_to_query} failed: {e}')
+                continue
 
             for an in answer.answer:
                 for rcd in an:
@@ -1011,7 +1025,14 @@ def create_db(db):
 
 
 def make_csv(data):
-    csv_data = 'Domain,Type,Name,Address,Target,Port,String\n'
+    """
+    Build CSV output with the csv module so commas, quotes and newlines inside
+    record values (TXT strings especially) cannot shift or split columns.
+    """
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator='\n')
+    writer.writerow(['Domain', 'Type', 'Name', 'Address', 'Target', 'Port', 'String'])
+
     for record_tmp in data:
         record = record_tmp
         # make sure that we are working with a dictionary.
@@ -1022,50 +1043,57 @@ def make_csv(data):
 
         domain = record.get('domain', '')
         type_ = record['type'].upper()
-        csv_data += f'{domain},{type_},'
 
         if type_ in ['PTR', 'A', 'AAAA', 'NS', 'SOA', 'MX']:
             if type_ in ['PTR', 'A', 'AAAA']:
-                csv_data += record.get('name', '')
+                name = record.get('name', '')
             elif type_ == 'NS':
-                csv_data += record.get('target', '')
+                name = record.get('target', '')
             elif type_ == 'SOA':
-                csv_data += record.get('mname', '')
+                name = record.get('mname', '')
             elif type_ == 'MX':
-                csv_data += record.get('exchange', '')
+                name = record.get('exchange', '')
 
-            csv_data += ',' + record.get('address', '') + (',' * 3) + '\n'
+            writer.writerow([domain, type_, name, record.get('address', ''), '', '', ''])
 
         elif type_ in ['TXT', 'SPF']:
+            name = ''
             if 'zone_server' not in record:
                 if type_ == 'SPF':
-                    csv_data += record.get('domain', '')
+                    name = record.get('domain', '')
                 else:
-                    csv_data += record.get('name', '')
+                    name = record.get('name', '')
 
-            csv_data += (',' * 4) + f"'{record.get('strings', '')}'\n"
+            writer.writerow([domain, type_, name, '', '', '', f"'{record.get('strings', '')}'"])
 
         elif type_ == 'SRV':
-            items = [
+            writer.writerow([
+                domain,
+                type_,
                 record.get('name', ''),
                 record.get('address', ''),
                 record.get('target', ''),
                 record.get('port', ''),
-            ]
-            csv_data += ','.join(items) + ',\n'
+                '',
+            ])
 
         elif type_ == 'CNAME':
-            csv_data += record.get('name', '') + (',' * 2)
-            csv_data += record.get('target', record.get('address', ''))
-
-            csv_data += (',' * 2) + '\n'
+            writer.writerow([
+                domain,
+                type_,
+                record.get('name', ''),
+                '',
+                record.get('target', record.get('address', '')),
+                '',
+                '',
+            ])
 
         else:
             # Handle not common records
             s = '; '.join([f'{k}={v}' for k, v in record.items() if k != 'type'])
-            csv_data += (',' * 4) + f"'{s}'\n"
+            writer.writerow([domain, type_, '', '', '', '', f"'{s}'"])
 
-    return csv_data
+    return buffer.getvalue()
 
 
 def write_json(jsonfile, data, scan_info):
@@ -1074,8 +1102,8 @@ def write_json(jsonfile, data, scan_info):
     JSON file.
     """
     scaninfo = {'type': 'ScanInfo', 'arguments': scan_info[0], 'date': scan_info[1]}
-    data.insert(0, scaninfo)
-    json_data = json.dumps(data, sort_keys=True, indent=4, separators=(',', ': '))
+    # Do not mutate the caller's list: the other writers share it
+    json_data = json.dumps([scaninfo, *data], sort_keys=True, indent=4, separators=(',', ': '))
     write_to_file(json_data, jsonfile)
 
 
@@ -1112,8 +1140,9 @@ def write_db(db, data):
             params = (domain, record_type, n.get('exchange', ''), n.get('address', ''))
 
         elif re.match(r'TXT', record_type):
-            query = 'insert into data( domain, type, text) values( ?, ?, ? )'
-            params = (domain, record_type, n.get('strings', ''))
+            # Keep the name: _dmarc/_domainkey rows are useless without it
+            query = 'insert into data( domain, type, name, text) values( ?, ?, ?, ? )'
+            params = (domain, record_type, n.get('name', ''), n.get('strings', ''))
 
         elif re.match(r'SPF', record_type):
             query = 'insert into data( domain, type, text) values( ?, ?, ? )'
@@ -2265,8 +2294,8 @@ def main():
         if not os.path.isfile(arguments.input_list):
             logger.error(f"Input list file '{arguments.input_list}' does not exist.")
             sys.exit(1)
-        with open(arguments.input_list) as f:
-            domain_list = [line.strip() for line in f if line.strip()]
+        with open(arguments.input_list, encoding='utf-8-sig') as f:
+            domain_list = [line.strip() for line in f if line.strip() and not line.strip().startswith('#')]
         if not domain_list:
             logger.error(f"No domains found in the input list file '{arguments.input_list}'.")
             sys.exit(1)

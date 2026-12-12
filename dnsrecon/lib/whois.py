@@ -21,6 +21,7 @@ __name__ = 'whois.py'
 
 WHOIS_PORT_NUMBER = 43
 WHOIS_RECEIVE_BUFFER_SIZE = 4096
+WHOIS_TIMEOUT = 15
 
 
 def get_whois(ip_addrs):
@@ -46,24 +47,26 @@ def whois(target, whois_srv):
     string and returns the answer of the query.
     """
     response = ''
-    counter = 1
     try:
+        # A timeout and a finally-close: a whois server that stalls must not hang
+        # the scan, and the socket must not leak when the query fails.
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.connect((whois_srv, WHOIS_PORT_NUMBER))
-        if whois_srv == 'whois.arin.net':
-            s.send(('n ' + target + '\r\n').encode('utf-8'))
-        else:
-            s.send((target + '\r\n').encode('utf-8'))
-        response = ''
-        while True:
-            d = s.recv(WHOIS_RECEIVE_BUFFER_SIZE)
-            if not d:
-                break
-            response += d.decode('utf-8')
-            counter += 1
-            if counter == 5:
-                break
-        s.close()
+        s.settimeout(WHOIS_TIMEOUT)
+        try:
+            s.connect((whois_srv, WHOIS_PORT_NUMBER))
+            if whois_srv == 'whois.arin.net':
+                s.send(('n ' + target + '\r\n').encode('utf-8'))
+            else:
+                s.send((target + '\r\n').encode('utf-8'))
+            # Read until the server closes: long ARIN answers are bigger than a
+            # few receive buffers, so there is no fixed chunk cap.
+            while True:
+                d = s.recv(WHOIS_RECEIVE_BUFFER_SIZE)
+                if not d:
+                    break
+                response += d.decode('utf-8', errors='replace')
+        finally:
+            s.close()
     except Exception as e:
         print(e)
 
