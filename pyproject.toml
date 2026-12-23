@@ -21,7 +21,7 @@ dependencies = [
     "uvicorn[standard]==0.54.0",
     "slowapi==0.1.10",
     "stamina==26.1.0",
-    "ujson==5.13.0",
+    "ujson==6.0.0",
 ]
 
 [project.optional-dependencies]
