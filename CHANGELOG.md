@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Fixed `check_bindversion()` keeping only the text after the last space of the `version.bind` answer.
+
 ## [1.7.0] - 2026-12-03
 
 ### Added
