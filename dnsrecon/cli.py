@@ -1188,7 +1188,7 @@ def check_bindversion(res, ns_server, timeout):
         try:
             response = res.query(request, ns_server, timeout=timeout, one_rr_per_rrset=True)
             if len(response.answer) > 0:
-                version = response.answer[0].to_text().split(' ')[-1]
+                version = response.answer[0].to_text().split(' ', 4)[-1]
                 logger.info(f'\t Bind Version for {ns_server} {version}')
 
         except OSError, dns.resolver.NXDOMAIN, dns.exception.Timeout, dns.resolver.NoAnswer, dns.query.BadResponse:

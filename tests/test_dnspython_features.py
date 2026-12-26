@@ -241,6 +241,21 @@ def test_check_nsid(nsid, expected):
         assert cli.check_nsid(res, NS_IP, 1.0) == expected
 
 
+@pytest.mark.parametrize('version', ['"9.18.1"', '"unbound 1.19.2"'])
+def test_check_bindversion(version):
+    res = MagicMock()
+    res._recursion_desired = True
+
+    def fake_query(request, where, timeout, one_rr_per_rrset):
+        response = dns.message.make_response(request)
+        response.answer.append(dns.rrset.from_text('version.bind.', 0, 'CH', 'TXT', version))
+        return response
+
+    res.query.side_effect = fake_query
+    with patch.dict(cli.CONFIG, {'disable_check_bindversion': False}):
+        assert cli.check_bindversion(res, NS_IP, 1.0) == version
+
+
 # --- NSEC3 enumeration -------------------------------------------------------------
 
 SALT = bytes.fromhex('ab')
