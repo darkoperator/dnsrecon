@@ -183,3 +183,47 @@ def test_whois_ips_non_interactive_skips_prompt():
         cli.whois_ips(MagicMock(), [], whois_ranges=ranges, interactive=False)
     stdin.readline.assert_not_called()
     assert mock_rvl.called
+
+
+def _brute_with_filter(tmp_path, answers):
+    """Run brute_domain() with -f over the given rows, the first one being the wildcard's."""
+    wildcard, *names = answers
+    res = MagicMock()
+    res.get_ip.side_effect = answers.get
+    res.get_a.side_effect = lambda name: [row for row in answers[name] if row[0] != 'AAAA']
+    res.bulk_lookup.side_effect = lambda kind, targets, threads, on_result: [on_result(t, answers[t]) for t in targets]
+    wordlist = tmp_path / 'names.txt'
+    wordlist.write_text('\n'.join(name.removesuffix('.example.com') for name in names))
+    with patch('dnsrecon.cli.generate_testname', return_value=wildcard):
+        return cli.brute_domain(res, str(wordlist), 'example.com', filter_=True, ignore_wildcard=True)
+
+
+def test_brute_domain_filters_wildcard_alias(tmp_path):
+    """-f must drop names with the alias of the wildcard and keep names with another one."""
+    lb = ['CNAME', 'lb.example.net', 'edge.example.org']
+    found = _brute_with_filter(
+        tmp_path,
+        {
+            'x.example.com': [['CNAME', 'x.example.com', 'lb.example.net'], lb, ['A', 'edge.example.org', '192.0.2.1']],
+            # The load balancer has another address by now
+            'no.example.com': [['CNAME', 'no.example.com', 'lb.example.net'], lb, ['A', 'edge.example.org', '192.0.2.7']],
+            'cdn.example.com': [['CNAME', 'cdn.example.com', 'edge.example.org'], ['A', 'edge.example.org', '192.0.2.7']],
+        },
+    )
+    assert found == [
+        {'type': 'CNAME', 'name': 'cdn.example.com', 'target': 'edge.example.org'},
+        {'type': 'A', 'name': 'edge.example.org', 'address': '192.0.2.7'},
+    ]
+
+
+def test_brute_domain_filters_wildcard_ipv6(tmp_path):
+    """-f must drop the IPv6 address of the wildcard as well."""
+    found = _brute_with_filter(
+        tmp_path,
+        {
+            'x.example.com': [['A', 'x.example.com', '192.0.2.1'], ['AAAA', 'x.example.com', '2001:db8::1']],
+            'no.example.com': [['A', 'no.example.com', '192.0.2.1'], ['AAAA', 'no.example.com', '2001:db8::1']],
+            'mail.example.com': [['AAAA', 'mail.example.com', '2001:db8::25']],
+        },
+    )
+    assert found == [{'type': 'AAAA', 'name': 'mail.example.com', 'address': '2001:db8::25'}]

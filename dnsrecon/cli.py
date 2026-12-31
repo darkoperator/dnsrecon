@@ -418,21 +418,35 @@ def generate_testname(name_len, name_suffix):
     return ''.join(testname) + '.' + name_suffix
 
 
+def first_alias(rows):
+    """
+    Return the CNAME target of the looked up name itself, without the rest of the
+    alias chain, or None if the name is no alias.
+    """
+    aliases = [(name_, target_) for type_, name_, target_ in rows if type_ == 'CNAME']
+    targets = {target_ for _, target_ in aliases}
+    return next((target_ for name_, target_ in aliases if name_ not in targets), None)
+
+
 def check_wildcard(res, domain_trg):
     """
     Function for checking if Wildcard resolution is configured for a Domain
     """
     testname = generate_testname(12, domain_trg)
 
-    ips = res.get_a(testname)
-    if not ips:
+    rows = res.get_ip(testname)
+    if not rows:
         return None
 
+    # Of an alias chain only the first target belongs to the wildcard record itself
+    alias = first_alias(rows)
     wildcard_set = set()
     logger.debug('Wildcard resolution is enabled on this domain')
-    for ip in ips:
-        logger.debug(f'It is resolving to {ip[2]}')
-        wildcard_set.add(ip[2])
+    for type_, _, address_or_target_ in rows:
+        if (type_ == 'CNAME' and address_or_target_ != alias) or address_or_target_ in wildcard_set:
+            continue
+        logger.debug(f'It is resolving to {address_or_target_}')
+        wildcard_set.add(address_or_target_)
     logger.debug('All queries will resolve to this list of addresses!!')
     return wildcard_set
 
@@ -739,6 +753,11 @@ def brute_domain(
         return []
 
     def on_result(target, result):
+        # A name with the alias of the wildcard cannot be told apart from it, even if
+        # that alias has other addresses by now
+        if filter_ and wildcard_set and first_alias(result) in wildcard_set:
+            result = []
+
         # Display logs as soon as each lookup completes
         for type_, name_, address_or_target_ in result:
             print_and_append = False
