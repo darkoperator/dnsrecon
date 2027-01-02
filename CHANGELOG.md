@@ -4,6 +4,7 @@
 
 ### Fixed
 - Fixed `check_bindversion()` keeping only the text after the last space of the `version.bind` answer.
+- Fixed the wildcard filter (`-f`, `/brute_domain`) letting through every name when the wildcard record is a CNAME or has an IPv6 address.
 
 ## [1.7.0] - 2026-12-03
 
